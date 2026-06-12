@@ -408,6 +408,42 @@ def extract_images(page: fitz.Page, doc: fitz.Document) -> list:
     return images
 
 
+def _detect_page_name_from_content(sections: dict, default_name: str) -> str:
+    """Dynamically detect page name from 'Component Type' text spans."""
+    spans = sections.get("header_table", []) + sections.get("body", [])
+    
+    for span in spans:
+        text = span.get("text", "").strip()
+        # Look for "Component Type" case-insensitive
+        if "component type" in text.lower():
+            # Check if it's inline (e.g. "Component Type : Foil")
+            inline_val = re.sub(r'(?i)^.*component type\s*[:\-]?\s*', '', text).strip()
+            if inline_val:
+                return inline_val
+
+            # Otherwise, find the span immediately to the right on the same vertical line
+            my_bbox = span["bbox"]
+            my_cy = (my_bbox[1] + my_bbox[3]) / 2
+            
+            candidates = []
+            for other in spans:
+                if other == span: continue
+                ob = other["bbox"]
+                ocy = (ob[1] + ob[3]) / 2
+                # Check if it's roughly on the same line (within 15 points) and to the right
+                if abs(ocy - my_cy) < 15 and ob[0] > my_bbox[0]:
+                    candidates.append(other)
+            
+            if candidates:
+                # Sort candidates by X coordinate to get the closest one to the right
+                candidates.sort(key=lambda x: x["bbox"][0])
+                val = candidates[0].get("text", "").strip()
+                if val:
+                    return val
+                    
+    return default_name
+
+
 # ═══════════════════════════════════════════════════════════════
 # PAGE-LEVEL EXTRACTION
 # ═══════════════════════════════════════════════════════════════
@@ -419,8 +455,6 @@ def extract_page_data(page: fitz.Page, doc: fitz.Document, page_index: int) -> d
     rect = page.rect
     width_pt, height_pt = rect.width, rect.height
     header_threshold = height_pt * 0.20
-    # CHANGED: Dynamic check based on page name instead of hardcoded indices [2, 3]
-    is_insert = "insert" in config["name"].lower()
 
     # 1. Paths first (zone detection needs them)
     paths = extract_paths_enhanced(page)
@@ -428,10 +462,20 @@ def extract_page_data(page: fitz.Page, doc: fitz.Document, page_index: int) -> d
     # 2. Zone detection
     zones = detect_zones(paths, width_pt, height_pt, header_threshold)
 
-    # 3. Text extraction
-    sections = extract_text_spans_enhanced(page, header_threshold, is_insert)
+    # 3. Initial text extraction (without insert logic to get raw text)
+    sections = extract_text_spans_enhanced(page, header_threshold, is_insert=False)
 
-    # 4. Assign spans to zones
+    # 4. Detect dynamic page name from extracted text
+    detected_name = _detect_page_name_from_content(sections, config["name"])
+    
+    # 5. Check if it's actually an insert based on REAL content
+    is_insert = "insert" in detected_name.lower()
+
+    # 6. Re-extract with proper line spacing if it is an insert
+    if is_insert:
+        sections = extract_text_spans_enhanced(page, header_threshold, is_insert=True)
+
+    # 7. Assign spans to zones
     for span in sections["body"]:
         span["zone"] = assign_span_to_zone(span["bbox"], zones)
 
@@ -479,7 +523,7 @@ def extract_page_data(page: fitz.Page, doc: fitz.Document, page_index: int) -> d
         clean_zones.append({k: v for k, v in z.items() if k != "bbox_pt"})
 
     return {
-        "name": config["name"],
+        "name": detected_name,
         "sections": sections,
         "body_text": body_text,
         "rotated_elements": rotated_elements,
